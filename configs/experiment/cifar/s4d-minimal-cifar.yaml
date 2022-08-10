@@ -2,7 +2,7 @@
 defaults:
   - /pipeline: cifar
   - /model: s4
-  - override /model/layer: s4d_minimal
+  - override /model/layer: s4d
   - override /scheduler: cosine_warmup
 
 model:
