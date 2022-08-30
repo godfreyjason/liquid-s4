@@ -9,10 +9,9 @@ from torchmetrics.functional import accuracy
 
 
 class ODELSTMCell(nn.Module):
-    def __init__(self, d_model, d_hidden, solver_type="dopri5"):
+    def __init__(self, d_model, d_hidden,solver_type):
         super(ODELSTMCell, self).__init__()
         self.solver_type = solver_type
-        self.fixed_step_solver = solver_type.startswith("fixed_")
         self.lstm = nn.LSTMCell(d_model, d_hidden)
         # 1 hidden layer NODE
         self.f_node = nn.Sequential(
@@ -22,32 +21,18 @@ class ODELSTMCell(nn.Module):
         )
         self.d_model = d_model
         self.d_hidden = d_hidden
-        if not self.fixed_step_solver:
-            self.node = NeuralDE(self.f_node, solver=solver_type)
-        else:
-            options = {
-                "fixed_euler": self.euler,
-                "fixed_heun": self.heun,
-                "fixed_rk4": self.rk4,
-            }
-            if not solver_type in options.keys():
-                raise ValueError("Unknown solver type '{:}'".format(solver_type))
-            self.node = options[self.solver_type]
+        options = {
+            "fixed_euler": self.euler,
+            "fixed_heun": self.heun,
+            "fixed_rk4": self.rk4,
+        }
+        if not solver_type in options.keys():
+            raise ValueError("Unknown solver type '{:}'".format(solver_type))
+        self.node = options[self.solver_type]
 
     def forward(self, input, hx, ts):
         new_h, new_c = self.lstm(input, hx)
-        if self.fixed_step_solver:
-            new_h = self.solve_fixed(new_h, ts)
-        else:
-            indices = torch.argsort(ts)
-            batch_size = ts.size(0)
-            device = input.device
-            s_sort = ts[indices]
-            s_sort = s_sort + torch.linspace(0, 1e-4, batch_size, device=device)
-            # HACK: Make sure no two points are equal
-            trajectory = self.node.trajectory(new_h, s_sort)
-            new_h = trajectory[indices, torch.arange(batch_size, device=device)]
-
+        new_h = self.solve_fixed(new_h, ts)
         return (new_h, new_c)
 
     def solve_fixed(self, x, ts):
@@ -94,7 +79,7 @@ class ODELSTM(nn.Module):
         self.rnn_cell = ODELSTMCell(d_model, d_hidden, solver_type=solver_type)
         self.fc = nn.Linear(self.d_hidden, self.d_output)
 
-    def forward(self, x, state=None, timespans=None, mask=None):
+    def forward(self, x, timespans=None):
         device = x.device
         batch_size = x.size(0)
         seq_len = x.size(1)
@@ -114,62 +99,9 @@ class ODELSTM(nn.Module):
             hidden_state = self.rnn_cell.forward(inputs, hidden_state, ts)
             current_output = self.fc(hidden_state[0])
             outputs.append(current_output)
-            if mask is not None:
-                cur_mask = mask[:, t].view(batch_size, 1)
-                last_output = cur_mask * current_output + (1.0 - cur_mask) * last_output
-            else:
-                last_output = current_output
+            last_output = current_output
         if self.return_sequences:
             outputs = torch.stack(outputs, dim=1)  # return entire sequence
         else:
             outputs = last_output  # only last item
         return outputs, hidden_state
-
-
-class IrregularSequenceLearner(pl.LightningModule):
-    def __init__(self, model, lr=0.005):
-        super().__init__()
-        self.model = model
-        self.lr = lr
-
-    def training_step(self, batch, batch_idx):
-        if len(batch) == 4:
-            x, t, y, mask = batch
-        else:
-            x, t, y = batch
-            mask = None
-        y_hat = self.model.forward(x, t, mask)
-        y_hat = y_hat.view(-1, y_hat.size(-1))
-        y = y.view(-1)
-        loss = nn.CrossEntropyLoss()(y_hat, y)
-        preds = torch.argmax(y_hat.detach(), dim=-1)
-        acc = accuracy(preds, y)
-        self.log("train_acc", acc, prog_bar=True)
-        self.log("train_loss", loss, prog_bar=True)
-        return {"loss": loss}
-
-    def validation_step(self, batch, batch_idx):
-        if len(batch) == 4:
-            x, t, y, mask = batch
-        else:
-            x, t, y = batch
-            mask = None
-        y_hat = self.model.forward(x, t, mask)
-        y_hat = y_hat.view(-1, y_hat.size(-1))
-        y = y.view(-1)
-
-        loss = nn.CrossEntropyLoss()(y_hat, y)
-
-        preds = torch.argmax(y_hat, dim=1)
-        acc = accuracy(preds, y)
-
-        self.log("val_loss", loss, prog_bar=True)
-        self.log("val_acc", acc, prog_bar=True)
-        return loss
-
-    def test_step(self, batch, batch_idx):
-        # Here we just reuse the validation_step for testing
-        return self.validation_step(batch, batch_idx)
-
-    def configure_optimizers(self):
-        return torch.optim.Adam(self.model.parameters(), lr=self.lr)

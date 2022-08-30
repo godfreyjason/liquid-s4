@@ -36,6 +36,8 @@ optimizer:
 # Scheduler
 trainer:
   max_epochs: 1000
+  gpus: 1
+
 # scheduler: cosine_warmup
 scheduler:
   num_warmup_steps: 1000
